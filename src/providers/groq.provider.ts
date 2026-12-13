@@ -53,8 +53,10 @@ export class GroqProvider implements AIProvider {
           ...normalizeHistory(history),
           { role: "user", content: message },
         ],
-        temperature: config.temperature ?? 0.8,
-        max_tokens: 300, // Audit #3: Ограничение стоимости — без этого AI может генерировать 10000+ токенов
+        temperature: config.temperature ?? 0.75,
+        frequency_penalty: config.frequencyPenalty ?? 0.15,
+        presence_penalty: config.presencePenalty ?? 0,
+        max_tokens: config.maxTokens ?? 300, // Audit #3: ограничение стоимости
       }),
     });
 

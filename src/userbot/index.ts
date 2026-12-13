@@ -3,6 +3,7 @@ import { env } from "../config/env";
 import { createRateLimiter } from "../utils/rate-limit";
 import { startUserbotClient } from "./client";
 import { registerUserbotHandlers, setNotificationBot } from "./handlers";
+import { startOutboxPoller } from "./outbox";
 
 // === Audit #7: Обработка необработанных ошибок в userbot процессе ===
 process.on("uncaughtException", (err) => {
@@ -29,6 +30,7 @@ async function startUserbot() {
 
   await startUserbotClient();
   registerUserbotHandlers({ incomingMessageLimiter });
+  await startOutboxPoller();
   console.log("[System] Userbot handlers registered. Diana is listening.");
 }
 

@@ -62,6 +62,10 @@ export function extractSearchQuery(text: string) {
   return sanitizeSearchQuery(rawQuery) || null;
 }
 
-export function buildSearchAugmentedPrompt(searchResults: string) {
-  return `Internet search results: ${searchResults}. Reply to the user using these results.`;
+export function buildSearchAugmentedPrompt(userMessage: string, searchResults: string) {
+  // Сообщение пользователя остаётся главным, результаты поиска — вспомогательная справка.
+  return (
+    `${userMessage}\n\n` +
+    `(справка из интернета, используй только если это реально отвечает на его вопрос: ${searchResults})`
+  );
 }

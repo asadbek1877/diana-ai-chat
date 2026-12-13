@@ -4,6 +4,7 @@ import type { UserEditState } from "../../services/admin.service";
 import { chatService } from "../../services/chat.service";
 import { LearningRepo } from "../../database/repositories/learning.repo";
 import { isAdmin } from "../middleware/auth";
+import { getMoodLabel } from "../../services/emotion.service";
 
 type StoredUserEditState = UserEditState & {
   timer: NodeJS.Timeout;
@@ -39,6 +40,26 @@ async function answerInvalidCallback(ctx: any) {
   await ctx.answerCallbackQuery({ text: "Invalid callback data", show_alert: true });
 }
 
+/**
+ * Пытается отредактировать текущее сообщение; если Telegram не даёт
+ * (сообщение старое / "message is not modified" / удалено) — шлёт новое.
+ * Без этого кнопка визуально "не реагирует".
+ */
+async function safeEdit(ctx: any, text: string, extra: Record<string, unknown>) {
+  try {
+    await ctx.editMessageText(text, extra);
+  } catch (error) {
+    const msg = String((error as any)?.description || (error as Error)?.message || "");
+    if (msg.includes("message is not modified")) return; // ничего не поменялось — это ок
+    console.warn("[admin] editMessageText failed, sending new message:", msg);
+    try {
+      await ctx.reply(text, extra);
+    } catch (replyError) {
+      console.error("[admin] reply after failed edit also failed:", replyError);
+    }
+  }
+}
+
 function clearUserState(adminId: number) {
   const existingState = userStates.get(adminId);
   if (existingState) {
@@ -59,6 +80,8 @@ function setUserState(adminId: number, state: UserEditState) {
 
 function buildDashboardMenu() {
   return new InlineKeyboard()
+    .text("🛠 Командный центр", "cc_open")
+    .row()
     .text("⚙️ Глобальные настройки", "menu_global")
     .row()
     .text("👥 Юзеры", "menu_users")
@@ -68,6 +91,52 @@ function buildDashboardMenu() {
     .text("🧠 Хотира (Фактлар)", "admin_memory")
     .row()
     .text("📢 Оммавий хабар (Рассылка)", "admin_broadcast");
+}
+
+const CC_MODEL_HINT = [
+  "Отправьте название модели одним сообщением.",
+  "",
+  "<b>Groq</b> (быстро, бесплатно):",
+  "• <code>llama-3.3-70b-versatile</code>",
+  "• <code>llama-3.1-8b-instant</code>",
+  "",
+  "<b>OpenRouter</b> (со слэшем):",
+  "• <code>deepseek/deepseek-chat</code>",
+  "• <code>meta-llama/llama-3.3-70b-instruct</code>",
+  "• <code>google/gemini-2.0-flash-001</code>",
+  "",
+  "<i>Для отмены — /cancel</i>",
+].join("\n");
+
+function buildCommandCenterMenu(isBotActive: boolean) {
+  return new InlineKeyboard()
+    .text("⚙️ Сменить модель", "cc_set_model")
+    .row()
+    .text("📝 Изменить промпт", "cc_set_prompt")
+    .row()
+    .text(isBotActive ? "🛑 Выключить ИИ (Kill Switch)" : "✅ Включить ИИ", "cc_toggle_bot")
+    .row()
+    .text("⬅️ Назад", "menu_back");
+}
+
+async function renderCommandCenter(ctx: any) {
+  const settings = await adminService.getSettings();
+  const isBotActive = settings?.isBotActive ?? true;
+  const model = (settings as any)?.currentModel || "llama-3.3-70b-versatile (по умолчанию)";
+
+  const text = [
+    "<b>🛠 КОМАНДНЫЙ ЦЕНТР ДИАНЫ</b>",
+    "",
+    `Статус ИИ: ${isBotActive ? "✅ ВКЛЮЧЕН" : "🛑 ОТКЛЮЧЕН"}`,
+    `Текущая модель: <code>${escapeHtml(model)}</code>`,
+    "",
+    "Что изменить?",
+  ].join("\n");
+
+  await safeEdit(ctx, text, {
+    parse_mode: "HTML",
+    reply_markup: buildCommandCenterMenu(isBotActive),
+  });
 }
 
 function buildUsersMenu(users: Array<{ telegramId: bigint; firstName: string | null; isTracking: boolean }>) {
@@ -96,6 +165,8 @@ function buildUserProfileMenu(telegramId: string, isTracking: boolean, isManualM
     .text("🎭 Изменить характер", `change_persona:${telegramId}`)
     .row()
     .text("📊 Обновить досье", `refresh_summary:${telegramId}`)
+    .text("🧠 Обновить память", `refresh_memory:${telegramId}`)
+    .row()
     .text("📥 Экспорт чата (.txt)", `export_chat:${telegramId}`)
     .row()
     .text("✏️ Изменить промпт", `set_prompt_${telegramId}`)
@@ -129,7 +200,7 @@ async function showDashboard(ctx: any, mode: "reply" | "edit") {
   };
 
   if (mode === "edit") {
-    await ctx.editMessageText(buildDashboardText(stats), payload);
+    await safeEdit(ctx, buildDashboardText(stats), payload);
     return;
   }
 
@@ -138,7 +209,8 @@ async function showDashboard(ctx: any, mode: "reply" | "edit") {
 
 async function renderUsersMenu(ctx: any) {
   const users = await adminService.getRecentUsers(15);
-  await ctx.editMessageText(
+  await safeEdit(
+    ctx,
     ["<b>👥 Последние пользователи</b>", "", "Нажмите на пользователя для просмотра карточки:"].join("\n"),
     {
       parse_mode: "HTML",
@@ -187,6 +259,14 @@ async function renderUserProfile(ctx: any, telegramId: string) {
   const personaLabel = getPersonaLabel((user as any).personaMode);
   const aiSummary = escapeHtml((user as any).aiSummary ?? "Идет сбор данных...");
 
+  const profile = (user as any).profile;
+  const moodLabel = getMoodLabel(profile?.currentMood);
+  const memoryFacts = escapeHtml(profile?.personalityNotes?.trim() || "Пока не собрана.");
+  const topics = Array.isArray(profile?.topicsDiscussed) ? profile.topicsDiscussed : [];
+  const topicsText = topics.length
+    ? escapeHtml(topics.map((t: any) => t?.topic).filter(Boolean).join(", "))
+    : "Пока нет данных.";
+
   const text = [
     `<b>📋 Карточка пользователя</b>`,
     "",
@@ -204,6 +284,11 @@ async function renderUserProfile(ctx: any, telegramId: string) {
     "",
     `📝 <b>Краткое досье от Дианы (Gemini):</b>`,
     `<i>${aiSummary}</i>`,
+    "",
+    `😶 <b>Текущее настроение:</b> ${moodLabel}`,
+    `🧠 <b>Что Диана помнит о нём:</b>`,
+    `<i>${memoryFacts}</i>`,
+    `💬 <b>Обсуждаемые темы:</b> ${topicsText}`,
   ].join("\n");
 
   const payload = {
@@ -212,7 +297,7 @@ async function renderUserProfile(ctx: any, telegramId: string) {
   };
 
   if (ctx.callbackQuery) {
-    await ctx.editMessageText(text, payload);
+    await safeEdit(ctx, text, payload);
   } else {
     await ctx.reply(text, payload);
   }
@@ -259,6 +344,23 @@ export async function handleAdminInputState(ctx: any) {
       return true;
     }
 
+    if (state.action === "waiting_for_global_model" && text) {
+      await adminService.setGlobalModel(text);
+      await ctx.reply(`✅ Глобальная модель установлена: <code>${escapeHtml(text)}</code>`, {
+        parse_mode: "HTML",
+        reply_markup: new InlineKeyboard().text("⬅️ В командный центр", "cc_open"),
+      });
+      return true;
+    }
+
+    if (state.action === "waiting_for_global_prompt" && text) {
+      await adminService.setGlobalPrompt(text);
+      await ctx.reply("✅ Глобальный промпт обновлён.", {
+        reply_markup: new InlineKeyboard().text("⬅️ В командный центр", "cc_open"),
+      });
+      return true;
+    }
+
     if (state.action === "waiting_for_manual_message" && text) {
       if (!state.telegramId) return true;
       try {
@@ -268,23 +370,23 @@ export async function handleAdminInputState(ctx: any) {
           return true;
         }
 
-        // Отправляем текст юзеру через Userbot (от имени Дианы)
-        const { userbotClient } = require("../../userbot/client");
-        await userbotClient.sendMessage(result.targetTelegramId, { message: text });
-        
-        await ctx.reply(`✅ Сообщение отправлено пользователю <code>${state.telegramId}</code>`, {
+        // Сообщение поставлено в очередь — userbot-процесс отправит его в течение пары секунд.
+        await ctx.reply(`✅ Сообщение поставлено в очередь и будет отправлено от имени Дианы пользователю <code>${state.telegramId}</code>`, {
           parse_mode: "HTML",
         });
       } catch (sendError) {
-        console.error("Send manual message error:", sendError);
-        await ctx.reply("❌ Ошибка при отправке сообщения. Возможно, пользователь заблокировал Диану.");
+        console.error("Queue manual message error:", sendError);
+        await ctx.reply(`❌ Не удалось поставить в очередь: ${(sendError as Error).message}`);
       }
       return true;
     }
 
     if (state.action === "waiting_for_memory_rule" && text) {
-      await LearningRepo.saveLearnedRule(text);
-      await ctx.reply(`✅ Факт успешно добавлен в память Дианы:\n"<i>${text}</i>"`, {
+      const saved = await LearningRepo.saveLearnedRule(text);
+      const replyText = saved
+        ? `✅ Факт успешно добавлен в память Дианы:\n"<i>${text}</i>"`
+        : `⚠️ Не сохранено: слишком коротко или похоже на команду. Напишите правило текстом (от 8 символов, без "/").`;
+      await ctx.reply(replyText, {
         parse_mode: "HTML",
         reply_markup: new InlineKeyboard().text("⬅️ Вернуться в память", "admin_memory")
       });
@@ -336,15 +438,67 @@ export async function handleAdminInputState(ctx: any) {
 }
 
 export function registerAdminHandlers(bot: Bot<any>) {
+  // === Диагностика: логируем каждое нажатие кнопки ===
+  bot.on("callback_query:data", async (ctx, next) => {
+    console.log(`[cb] "${ctx.callbackQuery.data}" from ${ctx.from?.id} (admin=${isAdmin(ctx)})`);
+    if (!isAdmin(ctx)) {
+      await ctx.answerCallbackQuery({ text: "Нет доступа", show_alert: true });
+      return;
+    }
+    await next();
+  });
+
   bot.command("start", async (ctx) => {
     await handleStart(ctx);
   });
   bot.command("admin", async (ctx) => {
     await handleAdmin(ctx);
   });
+  bot.command("cancel", async (ctx) => {
+    if (!ctx.from) return;
+    clearUserState(ctx.from.id);
+    await ctx.reply("Действие отменено.");
+  });
+
+  // === КОМАНДНЫЙ ЦЕНТР ===
+  bot.callbackQuery("cc_open", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await renderCommandCenter(ctx);
+  });
+
+  bot.callbackQuery("cc_set_model", async (ctx) => {
+    if (!ctx.from) return;
+    setUserState(ctx.from.id, { action: "waiting_for_global_model" });
+    await ctx.answerCallbackQuery();
+    await ctx.reply(CC_MODEL_HINT, { parse_mode: "HTML" });
+  });
+
+  bot.callbackQuery("cc_set_prompt", async (ctx) => {
+    if (!ctx.from) return;
+    const settings = await adminService.getSettings();
+    setUserState(ctx.from.id, { action: "waiting_for_global_prompt" });
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `Текущий промпт:\n\n<code>${escapeHtml((settings as any)?.systemPrompt || "(стандартный)")}</code>\n\nОтправьте новый одним сообщением. Для отмены — /cancel`,
+      { parse_mode: "HTML" }
+    );
+  });
+
+  bot.callbackQuery("cc_toggle_bot", async (ctx) => {
+    try {
+      const updated = await adminService.toggleBot();
+      await ctx.answerCallbackQuery({
+        text: updated?.isBotActive ? "✅ ИИ включён" : "🛑 ИИ выключен",
+        show_alert: true,
+      });
+      await renderCommandCenter(ctx);
+    } catch (error) {
+      console.error("cc_toggle_bot error:", error);
+      await ctx.answerCallbackQuery({ text: "Ошибка", show_alert: true });
+    }
+  });
 
   bot.callbackQuery("menu_back", async (ctx) => {
-    if (!isAdmin(ctx)) return;
     await ctx.answerCallbackQuery();
     await showDashboard(ctx, "reply");
   });
@@ -361,7 +515,7 @@ export function registerAdminHandlers(bot: Bot<any>) {
       .text("⬅️ Назад", "menu_back");
 
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText("<b>⚙️ Глобальные настройки</b>\n\nУправление глобальными уведомлениями (отключает все логи в админку и группу).", {
+    await safeEdit(ctx, "<b>⚙️ Глобальные настройки</b>\n\nУправление глобальными уведомлениями (отключает все логи в админку и группу).", {
       parse_mode: "HTML",
       reply_markup: keyboard
     });
@@ -395,7 +549,7 @@ export function registerAdminHandlers(bot: Bot<any>) {
     if (!isAdmin(ctx)) return;
     const stats = await adminService.getDashboardStats();
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText(
+    await safeEdit(ctx,
       [
         "<b>Подробная статистика</b>",
         "",
@@ -447,7 +601,7 @@ export function registerAdminHandlers(bot: Bot<any>) {
       topUsersText
     ].join("\n");
 
-    await ctx.editMessageText(text, {
+    await safeEdit(ctx, text, {
       parse_mode: "HTML",
       reply_markup: new InlineKeyboard().text("⬅️ Назад в меню", "menu_back")
     });
@@ -458,8 +612,9 @@ export function registerAdminHandlers(bot: Bot<any>) {
     if (!isAdmin(ctx)) return;
     await ctx.answerCallbackQuery();
     
-    const rules = await LearningRepo.getActiveRules();
-    
+    // В админке показываем все правила (в промпт попадают только первые MAX_ACTIVE_RULES_IN_PROMPT).
+    const rules = await LearningRepo.getActiveRules(1000);
+
     let text = "<b>🧠 Глобальная Память Дианы (Факты)</b>\n\n";
     if (rules.length === 0) {
       text += "<i>Пока нет активных фактов.</i>";
@@ -474,7 +629,7 @@ export function registerAdminHandlers(bot: Bot<any>) {
       .text("🗑 Очистить память", "clear_memory_rules").row()
       .text("⬅️ Назад в меню", "menu_back");
 
-    await ctx.editMessageText(text, {
+    await safeEdit(ctx, text, {
       parse_mode: "HTML",
       reply_markup: keyboard
     });
@@ -501,8 +656,8 @@ export function registerAdminHandlers(bot: Bot<any>) {
       .text("🗑 Очистить память", "clear_memory_rules").row()
       .text("⬅️ Назад в меню", "menu_back");
 
-    await ctx.editMessageText(
-      "<b>🧠 Глобальная Память Дианы (Факты)</b>\n\n<i>Пока нет активных фактов.</i>", 
+    await safeEdit(ctx,
+      "<b>🧠 Глобальная Память Дианы (Факты)</b>\n\n<i>Пока нет активных фактов.</i>",
       { parse_mode: "HTML", reply_markup: keyboard }
     );
   });
@@ -581,6 +736,32 @@ export function registerAdminHandlers(bot: Bot<any>) {
     } catch (error) {
       console.error("Refresh summary error:", error);
       await ctx.reply("❌ Ошибка при генерации досье.");
+    }
+  });
+
+  // === Refresh Memory (факты + темы) ===
+  bot.callbackQuery(/^refresh_memory:(.+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const telegramId = getValidTelegramId(ctx.match?.[1]);
+    if (!telegramId) {
+      await answerInvalidCallback(ctx);
+      return;
+    }
+
+    try {
+      await ctx.answerCallbackQuery({ text: "⏳ Обновляю память... Пожалуйста, подождите" });
+
+      const ok = await adminService.refreshUserMemory(telegramId);
+
+      if (!ok) {
+        await ctx.reply("❌ Пользователь не найден или ошибка при обновлении памяти.");
+        return;
+      }
+
+      await renderUserProfile(ctx, telegramId);
+    } catch (error) {
+      console.error("Refresh memory error:", error);
+      await ctx.reply("❌ Ошибка при обновлении памяти.");
     }
   });
 
@@ -675,7 +856,7 @@ export function registerAdminHandlers(bot: Bot<any>) {
       .text("⬅️ Назад к профилю", `user_profile:${telegramId}`);
 
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText("<b>🎭 Выберите характер для Дианы:</b>", {
+    await safeEdit(ctx, "<b>🎭 Выберите характер для Дианы:</b>", {
       parse_mode: "HTML",
       reply_markup: keyboard,
     });
@@ -735,5 +916,14 @@ export function registerAdminHandlers(bot: Bot<any>) {
     setUserState(ctx.from.id, { action: "waiting_for_model", telegramId });
     await ctx.answerCallbackQuery();
     await ctx.reply(`Отправьте новую модель для пользователя ${telegramId}`);
+  });
+
+  // === Catch-all: любая кнопка без обработчика (например из старого сообщения) ===
+  bot.on("callback_query:data", async (ctx) => {
+    console.warn(`[cb] UNHANDLED callback: "${ctx.callbackQuery.data}"`);
+    await ctx.answerCallbackQuery({
+      text: "Эта кнопка устарела. Откройте панель заново: /admin",
+      show_alert: true,
+    });
   });
 }

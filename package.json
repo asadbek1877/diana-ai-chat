@@ -28,6 +28,6 @@
     "start:bot": "node dist/index.js",
     "start:userbot": "node dist/userbot/index.js",
     "dev": "concurrently \"nodemon src/index.ts\" \"nodemon src/userbot/index.ts\"",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node -r ts-node/register/transpile-only --test src/**/*.test.ts"
   }
 }

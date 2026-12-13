@@ -80,8 +80,12 @@ model UserProfile {
   id               String   @id @default(uuid())
   userId           String   @unique
 
-  topicsDiscussed  Json
-  personalityNotes String   @db.Text
+  topicsDiscussed  Json     // [{ topic: string, lastMentioned: ISO date string }]
+  personalityNotes String   @db.Text // компактная сводка фактов о собеседнике (память)
+
+  currentMood        String    @default("neutral") // текущее эмоц. состояние собеседника
+  moodUpdatedAt       DateTime?
+  lastMemoryUpdateAt  DateTime? // когда факты/темы последний раз обновлялись через AI
 
   messageCount     Int      @default(0)
 

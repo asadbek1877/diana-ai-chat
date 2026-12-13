@@ -7,6 +7,14 @@ type SaveMessageInput = {
   source?: string;
 };
 
+// === Исходящие сообщения от админа (кросс-процессная очередь через таблицу Message) ===
+// Бот-процесс (grammy) НЕ подключён к userbot/MTProto, поэтому сам отправить не может.
+// Он кладёт строку с этим source, а userbot-процесс её забирает и реально отправляет.
+export const OUTBOX_PENDING = "admin_outbox_pending";
+export const OUTBOX_SENDING = "admin_outbox_sending";
+export const OUTBOX_SENT = "admin_manual";
+export const OUTBOX_FAILED = "admin_outbox_failed";
+
 export class MessageRepository {
   saveMessage(input: SaveMessageInput) {
     return prisma.message.create({
@@ -19,8 +27,49 @@ export class MessageRepository {
     });
   }
 
-  saveConversation(userId: string, userMessage: string, assistantMessage: string, source = "telegram_bot") {
-    return prisma.$transaction([
+  // Поставить исходящее сообщение админа в очередь на отправку через userbot-процесс.
+  queueAdminOutbox(userId: string, content: string) {
+    return prisma.message.create({
+      data: { userId, role: "assistant", content, source: OUTBOX_PENDING },
+    });
+  }
+
+  // Атомарно "забрать" пачку ожидающих сообщений (pending -> sending), чтобы не отправить дважды.
+  async claimPendingOutbox(take = 10) {
+    const pending = await prisma.message.findMany({
+      where: { source: OUTBOX_PENDING },
+      orderBy: { createdAt: "asc" },
+      take,
+      select: { id: true },
+    });
+    if (pending.length === 0) return [];
+
+    const ids = pending.map((p) => p.id);
+    await prisma.message.updateMany({
+      where: { id: { in: ids }, source: OUTBOX_PENDING },
+      data: { source: OUTBOX_SENDING },
+    });
+
+    return prisma.message.findMany({
+      where: { id: { in: ids }, source: OUTBOX_SENDING },
+      include: { user: true },
+    });
+  }
+
+  setMessageSource(id: string, source: string) {
+    return prisma.message.update({ where: { id }, data: { source } });
+  }
+
+  // Подстраховка при старте: вернуть "зависшие" в статусе sending обратно в pending.
+  requeueStuckOutbox() {
+    return prisma.message.updateMany({
+      where: { source: OUTBOX_SENDING },
+      data: { source: OUTBOX_PENDING },
+    });
+  }
+
+  async saveConversation(userId: string, userMessage: string, assistantMessage: string, source = "telegram_bot") {
+    const [, , profile] = await prisma.$transaction([
       prisma.message.create({
         data: { userId, role: "user", content: userMessage, source },
       }),
@@ -38,6 +87,8 @@ export class MessageRepository {
         },
       }),
     ]);
+
+    return profile; // содержит актуальный messageCount — используется для триггера обновления памяти
   }
 
   findRecentByUserId(userId: string, take: number) {

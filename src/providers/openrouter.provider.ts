@@ -31,11 +31,12 @@ function extractContent(data: OpenRouterResponse) {
     return content;
   }
 
+  // Ошибку НЕ возвращаем как сообщение — бросаем, чтобы сработал fallback на другого провайдера
   if (data.error?.message) {
-    return `ошибка от OpenRouter: ${data.error.message}`;
+    throw new Error(`OpenRouter: ${data.error.message}`);
   }
 
-  return "хз, че-то сервер завис";
+  throw new Error("OpenRouter: пустой ответ");
 }
 
 export class OpenRouterProvider implements AIProvider {
@@ -49,21 +50,19 @@ export class OpenRouterProvider implements AIProvider {
     let userMessage: any = message;
 
     if (config.imageBase64 && config.imageMimeType) {
-      // Vision модели (OpenRouter'да қўлайлашган)
-      model = "google/gemini-flash-1.5-vision"; // Агар коррози модел айтилса, унини ўзгартириш мумкин
-      
-      // Сўровни Vision форматида шакллантирамиз
+      // Vision модели (актуальный рабочий slug на OpenRouter)
+      model = "google/gemini-2.0-flash-001";
+
+      // Формат OpenAI-совместимый (OpenRouter принимает именно такой)
       userMessage = [
         {
           type: "text",
           text: message,
         },
         {
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: config.imageMimeType, // "image/jpeg", "image/png", и т.д.
-            data: config.imageBase64,
+          type: "image_url",
+          image_url: {
+            url: `data:${config.imageMimeType};base64,${config.imageBase64}`,
           },
         },
       ];
@@ -82,8 +81,10 @@ export class OpenRouterProvider implements AIProvider {
           ...normalizeHistory(history),
           { role: "user", content: userMessage },
         ],
-        temperature: config.temperature ?? 0.8,
-        max_tokens: 300, // Audit #3: Ограничение стоимости — без этого AI может генерировать 10000+ токенов
+        temperature: config.temperature ?? 0.75,
+        frequency_penalty: config.frequencyPenalty ?? 0.15,
+        presence_penalty: config.presencePenalty ?? 0,
+        max_tokens: config.maxTokens ?? 300, // Audit #3: ограничение стоимости
       }),
     });
 

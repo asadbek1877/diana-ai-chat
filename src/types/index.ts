@@ -8,6 +8,9 @@ export type AIProviderConfig = {
   model: string;
   systemPrompt: string;
   temperature?: number;
+  frequencyPenalty?: number; // Такрорларни камайтириш (0..2)
+  presencePenalty?: number; // Янги мавзуларни рағбатлантириш (0..2)
+  maxTokens?: number;
   imageBase64?: string; // Vision үчін - Base64 расм
   imageMimeType?: string; // MIME типи (image/jpeg, image/png, и т.д.)
 };

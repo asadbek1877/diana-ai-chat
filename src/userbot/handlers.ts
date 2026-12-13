@@ -6,9 +6,14 @@ import { userRepo } from "../database/repositories/user.repo";
 import { LearningRepo } from "../database/repositories/learning.repo";
 import { notifyAdmin, notifyAdminGroup } from "../logger/chatLogger";
 import { aiService } from "../services/ai.service";
+import { memoryService, MEMORY_UPDATE_INTERVAL } from "../services/memory.service";
 import { buildSearchAugmentedPrompt, extractLikeIntent, extractSearchQuery, formatDianaText, splitReplyIntoMessages } from "../services/text-formatter";
 import { userbotClient } from "./client";
+import { rememberPeer } from "./peer-cache";
 import { trackingInterceptor } from "../bot/middleware/tracking";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const rand = (min: number, max: number) => min + Math.floor(Math.random() * (max - min));
 
 export type SenderInfo = {
   id: bigint;
@@ -16,9 +21,15 @@ export type SenderInfo = {
   username: string | null;
 };
 
-// === Audit #4: Per-user cooldown (мин 30 сек между ответами) ===
+// === Audit #4: Per-user cooldown (минимальный интервал между ОТВЕТАМИ) ===
+// Раньше было 30 сек и сообщение внутри окна ПРОСТО ТЕРЯЛОСЬ (return) — отсюда
+// "иногда вообще игнорит". Теперь окно короткое, а при попадании в него
+// обработка переносится, сообщение не пропадает.
 const lastReplyTime = new Map<bigint, number>();
-const USER_COOLDOWN_MS = 30_000;
+const USER_COOLDOWN_MS = 5_000;
+
+// Кого прямо сейчас обрабатываем — чтобы не запускать двойную обработку одного юзера.
+const processingUsers = new Set<bigint>();
 
 // === Audit #5: Лимит поисков в день per-user ===
 const searchCountPerUser = new Map<bigint, number>();
@@ -108,7 +119,7 @@ async function buildReply(telegramId: bigint, message: string, history: Array<{ 
     telegramId,
     message,
     history,
-    provider: "openrouter",
+    provider: "groq",
     imageBase64, // Vision модели учун расм
     imageMimeType,
   });
@@ -125,11 +136,12 @@ async function buildReply(telegramId: bigint, message: string, history: Array<{ 
   searchCountPerUser.set(telegramId, currentSearchCount + 1);
 
   const searchResults = await searchInternet(query);
+  // Настоящее сообщение пользователя остаётся основным, результаты поиска идут как справка.
   return aiService.generateReply({
     telegramId,
-    message: buildSearchAugmentedPrompt(searchResults),
+    message: buildSearchAugmentedPrompt(message, searchResults),
     history,
-    provider: "openrouter",
+    provider: "groq",
   });
 }
 
@@ -191,15 +203,32 @@ async function downloadImageAsBase64(message: any): Promise<{ base64: string; mi
 }
 
 async function processUserQueue(queueManager: UserMessageQueue, telegramId: bigint) {
+  // Уже отвечаем этому юзеру — не начинаем второй проход. Сообщения останутся в очереди,
+  // подстрахуемся отложенным повтором, чтобы они не зависли.
+  if (processingUsers.has(telegramId)) {
+    setTimeout(() => {
+      processUserQueue(queueManager, telegramId).catch((e) =>
+        console.error("[Userbot] повтор обработки (busy):", e)
+      );
+    }, USER_COOLDOWN_MS);
+    return;
+  }
+
+  // === Audit #4: Слишком рано после прошлого ответа? НЕ теряем сообщение — переносим обработку.
+  const waitMs = USER_COOLDOWN_MS - (Date.now() - (lastReplyTime.get(telegramId) || 0));
+  if (waitMs > 0) {
+    setTimeout(() => {
+      processUserQueue(queueManager, telegramId).catch((e) =>
+        console.error("[Userbot] отложенная обработка (cooldown):", e)
+      );
+    }, waitMs + 50);
+    return;
+  }
+
   const queue = queueManager.consume(telegramId);
   if (!queue) return;
 
-  // === Audit #4: Per-user cooldown — минимум 30 сек между ответами ===
-  const now = Date.now();
-  const lastReply = lastReplyTime.get(telegramId) || 0;
-  if (now - lastReply < USER_COOLDOWN_MS) return;
-  lastReplyTime.set(telegramId, now);
-
+  processingUsers.add(telegramId);
   const combinedText = queue.texts.join("\n");
   const lastMsg = queue.lastMessage; // Энг сўнгги хабар объекти
 
@@ -246,36 +275,52 @@ async function processUserQueue(queueManager: UserMessageQueue, telegramId: bigi
 
     // Юзер ухлаяптими ёки бандми? Текширамиз.
     const lowerText = combinedText.toLowerCase();
-    const isBusyOrSleeping = 
-      lowerText.includes("спокойной ночи") || 
-      lowerText.includes("сплю") || 
-      lowerText.includes("спать") || 
-      lowerText.includes("занят") || 
-      lowerText.includes("позже") || 
+    const isBusyOrSleeping =
+      lowerText.includes("спокойной ночи") ||
+      lowerText.includes("сплю") ||
+      lowerText.includes("спать") ||
+      lowerText.includes("занят") ||
+      lowerText.includes("позже") ||
       lowerText.includes("потом");
 
-    // Агар банд бўлса, Диана кейин ўзи биринчи бўлиб ёзмайди (canMessageFirst = false)
-    // Агар оддий хабар бўлса, ҳаммаси жойида (canMessageFirst = true)
-    await userRepo.updateActivity(telegramId, !isBusyOrSleeping);
+    // "Право на покой": явная просьба больше не писать первой — отдельно от "занят/попозже",
+    // это не временная пауза, а прямая граница, которую нужно уважать.
+    const isBoundaryRequest =
+      lowerText.includes("не пиши мне") ||
+      lowerText.includes("не пиши больше") ||
+      lowerText.includes("отстань") ||
+      lowerText.includes("оставь меня в покое") ||
+      lowerText.includes("хватит писать") ||
+      lowerText.includes("больше не пиши");
 
-    await userbotClient.invoke(new Api.account.UpdateStatus({ offline: false }));
-    // Искусственная задержка перед печатью убрана для моментального ответа
-    
+    // Агар банд/чегара бўлса, Диана кейин ўзи биринчи бўлиб ёзмайди (canMessageFirst = false)
+    // Агар оддий хабар бўлса, ҳаммаси жойида (canMessageFirst = true)
+    await userRepo.updateActivity(telegramId, !(isBusyOrSleeping || isBoundaryRequest));
+
+    // Живая последовательность: сначала появляемся в сети...
+    try {
+      await userbotClient.invoke(new Api.account.UpdateStatus({ offline: false }));
+    } catch (e: any) { console.error("UpdateStatus(online) хато:", (e as Error).message); }
+    await sleep(rand(400, 900));
+
     // Telegram'га мурожаат қилиш учун ЭНГ ТЎҒРИ ва ХАВФСИЗ усул (InputChat)
     const inputChat = await lastMsg.getInputChat();
 
-    // Хабарни ўқилган қилиш
+    // ...потом "читаем" сообщение...
     try {
         await userbotClient.invoke(new Api.messages.ReadHistory({ peer: inputChat, maxId: lastMsg.id }));
     } catch (e: any) { console.error("ReadHistory хато:", (e as Error).message); }
+    await sleep(rand(500, 1100));
 
-    // "Ёзяпти" статусини ёқиш
+    // ...потом включаем "печатает..."
     try {
         await userbotClient.invoke(new Api.messages.SetTyping({ peer: inputChat, action: new Api.SendMessageTypingAction() }));
     } catch (e: any) { console.error("Typing хато:", (e as Error).message); }
 
-    // Базадан тарихни олиш ва AI га бериш
-    const recentMessages = await messageRepo.findRecentByUserId(user.id, 10);
+    // Базадан тарихни олиш ва AI га бериш.
+    // 18 сообщений (~9 обменов) — чтобы модель видела нить разговора и замечала,
+    // что предыдущие ответы ушли не в тему.
+    const recentMessages = await messageRepo.findRecentByUserId(user.id, 18);
     const history = [...recentMessages].reverse();
     
     // === SELF-LEARNING: Сигналларни текшириш ===
@@ -290,12 +335,15 @@ async function processUserQueue(queueManager: UserMessageQueue, telegramId: bigi
       lowerMsg.includes("тупая");
 
     // 2. Ижобий сигналлар (Мукофот)
-    const isPositive = 
-      lowerMsg.includes("❤️") || 
-      lowerMsg.includes("🔥") || 
-      lowerMsg.includes("хаха") || 
-      lowerMsg.includes("ахах") || 
-      lowerMsg.includes("класс");
+    // ВАЖНО: смех ("хаха"/"ахах") и "класс" НЕ считаем успехом — юзер часто смеётся
+    // над саркастичным подколом, и это раскручивало петлю "шути ещё больше".
+    // Оставляем только явные знаки симпатии.
+    const isPositive =
+      lowerMsg.includes("❤️") ||
+      lowerMsg.includes("🔥") ||
+      lowerMsg.includes("люблю тебя") ||
+      lowerMsg.includes("ты лучшая") ||
+      lowerMsg.includes("солнышко");
 
     // Агар хабарда сигнал бўлса ва базада Диананинг олдинги жавоби бўлса, уни сақлаймиз.
     if (isNegative || isPositive) {
@@ -311,7 +359,22 @@ async function processUserQueue(queueManager: UserMessageQueue, telegramId: bigi
     const rawReply = await buildReply(telegramId, combinedText, history, queue.imageBase64, queue.imageMimeType);
     const { hasLikeIntent, text } = extractLikeIntent(formatDianaText(rawReply));
 
-    await messageRepo.saveConversation(user.id, combinedText, text, "telegram_userbot");
+    // "Печатает..." ещё немного перед отправкой — тем дольше, чем длиннее ответ (макс ~4.5с).
+    const typingMs = Math.min(4500, Math.max(1200, text.length * 45));
+    try {
+      await userbotClient.invoke(new Api.messages.SetTyping({ peer: inputChat, action: new Api.SendMessageTypingAction() }));
+    } catch (e) { /* индикатор печати необязателен */ }
+    await sleep(typingMs);
+
+    const updatedProfile = await messageRepo.saveConversation(user.id, combinedText, text, "telegram_userbot");
+
+    // === Долгосрочная память: раз в MEMORY_UPDATE_INTERVAL сообщений пересчитываем
+    // факты о пользователе и темы разговора через AI. Fire-and-forget — не блокирует ответ.
+    if (updatedProfile && updatedProfile.messageCount % MEMORY_UPDATE_INTERVAL === 0) {
+      memoryService.updateUserMemory(user.id).catch((err) =>
+        console.error("[Userbot] Ошибка фонового обновления памяти:", err)
+      );
+    }
 
     // === Tracking Interceptor: пересылка сообщения админу если isTracking === true ===
     if (notificationBot) {
@@ -360,7 +423,11 @@ async function processUserQueue(queueManager: UserMessageQueue, telegramId: bigi
   } catch (error) {
     console.error("[Userbot] Навбатни қайта ишлашда хатолик:", error);
   } finally {
-    queueManager.clear(telegramId);
+    // Отсчёт кулдауна — от момента, когда ответ реально отправлен.
+    lastReplyTime.set(telegramId, Date.now());
+    processingUsers.delete(telegramId);
+    // НЕ вызываем queueManager.clear здесь: consume() уже забрал очередь, а если за время
+    // ответа пришли новые сообщения — у них свой debounce-таймер, и его нельзя убивать.
   }
 }
 
@@ -384,6 +451,11 @@ export function registerUserbotHandlers(options: RegisterUserbotHandlersOptions)
     if (!senderEntity || !senderEntity.id) return;
 
     const telegramId = BigInt(senderEntity.id.toString());
+
+    // Запоминаем "живую" entity собеседника — чтобы отправка от имени Дианы
+    // (проактив / ручной ответ админа) потом не падала с "не удалось определить получателя".
+    rememberPeer(telegramId, senderEntity);
+
     if (options.incomingMessageLimiter.isLimited(telegramId)) return;
 
     const sender: SenderInfo = {

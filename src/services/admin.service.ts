@@ -2,11 +2,19 @@ import { settingsRepo } from "../database/repositories/settings.repo";
 import { userRepo } from "../database/repositories/user.repo";
 import { messageRepo } from "../database/repositories/message.repo";
 import { generateUserDossier } from "./gemini.service";
+import { memoryService } from "./memory.service";
 
 const TELEGRAM_ID_PATTERN = /^\d+$/;
 
 export type UserEditState = {
-  action: "waiting_for_prompt" | "waiting_for_model" | "waiting_for_manual_message" | "waiting_for_broadcast" | "waiting_for_memory_rule";
+  action:
+    | "waiting_for_prompt"
+    | "waiting_for_model"
+    | "waiting_for_manual_message"
+    | "waiting_for_broadcast"
+    | "waiting_for_memory_rule"
+    | "waiting_for_global_model"
+    | "waiting_for_global_prompt";
   telegramId?: string;
 };
 
@@ -47,6 +55,27 @@ class AdminService {
     return settingsRepo.toggleNotifications();
   }
 
+  // === Командный центр: глобальные настройки ===
+  toggleBot() {
+    return settingsRepo.toggleBot();
+  }
+
+  async setGlobalModel(model: string) {
+    const saved = await settingsRepo.saveModel(model.trim());
+    settingsRepo.invalidateCache();
+    return saved;
+  }
+
+  async setGlobalPrompt(prompt: string) {
+    const saved = await settingsRepo.savePrompt(prompt.trim());
+    settingsRepo.invalidateCache();
+    return saved;
+  }
+
+  getSettings() {
+    return settingsRepo.getSettings();
+  }
+
   async getDashboardStatsDetails() {
     const [usersCount, messages24h, topUsers] = await Promise.all([
       userRepo.countUsers(),
@@ -61,7 +90,16 @@ class AdminService {
   }
 
   getUserProfile(telegramId: string) {
-    return userRepo.findByTelegramId(parseTelegramId(telegramId));
+    return userRepo.findByTelegramId(parseTelegramId(telegramId), true);
+  }
+
+  // === Память: принудительное обновление фактов/тем по кнопке в админке ===
+  async refreshUserMemory(telegramId: string): Promise<boolean> {
+    const user = await userRepo.findByTelegramId(parseTelegramId(telegramId));
+    if (!user) return false;
+
+    await memoryService.updateUserMemory(user.id, true); // ручной запуск админом — не считаем в дневной лимит
+    return true;
   }
 
   resetUserSettings(telegramId: string) {
@@ -164,26 +202,20 @@ class AdminService {
   }
 
   /**
-   * Отправляет ручное сообщение от имени Дианы.
-   * Сохраняет в БД как assistant-сообщение и возвращает telegramId для отправки.
+   * Ставит ручное сообщение от имени Дианы в очередь на отправку.
+   * Реально отправляет userbot-процесс (бот-процесс не подключён к MTProto).
    */
   async sendManualMessage(
     telegramId: string,
     text: string
-  ): Promise<{ targetTelegramId: bigint } | null> {
+  ): Promise<{ targetTelegramId: bigint; username: string | null } | null> {
     const tgId = parseTelegramId(telegramId);
     const user = await userRepo.findByTelegramId(tgId);
     if (!user) return null;
 
-    // Сохраняем ручное сообщение как assistant в историю переписки
-    await messageRepo.saveMessage({
-      userId: user.id,
-      role: "assistant",
-      content: text,
-      source: "admin_manual",
-    });
+    await messageRepo.queueAdminOutbox(user.id, text);
 
-    return { targetTelegramId: user.telegramId };
+    return { targetTelegramId: user.telegramId, username: user.username ?? null };
   }
   setPersonaMode(telegramId: string, personaMode: string) {
     return userRepo.setPersonaMode(parseTelegramId(telegramId), personaMode);

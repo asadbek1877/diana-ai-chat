@@ -2,6 +2,7 @@ import { Bot } from "grammy";
 import { env } from "../../config/env";
 import { chatService } from "../../services/chat.service";
 import { handleAdminInputState } from "./admin.handler";
+import { isAdmin } from "../middleware/auth";
 
 function isTextMessage(ctx: any) {
   return Boolean(ctx.message && "text" in ctx.message && typeof ctx.message.text === "string");
@@ -28,15 +29,8 @@ export async function handleAdminGroupReply(ctx: any) {
     return;
   }
 
-  // Admin manually replies to a user — send via Userbot
-  if (result.textToSend) {
-    const { userbotClient } = require("../../userbot/client");
-    try {
-      await userbotClient.sendMessage(result.targetTelegramId, { message: result.textToSend });
-    } catch (err) {
-      console.error("Admin group reply error:", err);
-      await ctx.reply("❌ Ошибка при отправке сообщения юзеру через Userbot.");
-    }
+  if (result.queued) {
+    await ctx.reply("✅ В очереди на отправку от имени Дианы. AI для этого юзера на паузе (/ai — вернуть).");
   }
 }
 
@@ -55,7 +49,21 @@ export async function onMessage(ctx: any, _bot: Bot<any>) {
     if (!ctx.message || !ctx.from || !ctx.chat) return;
 
     // Admin group replies (admin manually responds to a user via the bot)
-    if (ctx.chat.id === env.ADMIN_GROUP_ID) {
+    if (Number.isFinite(env.ADMIN_GROUP_ID) && ctx.chat.id === env.ADMIN_GROUP_ID) {
+      await handleAdminGroupReply(ctx);
+      return;
+    }
+
+    // Admin отвечает на уведомление ("ID: <номер>") прямо в личке с ботом —
+    // это тоже отправка от имени Дианы. Работает даже без ADMIN_GROUP_ID.
+    if (
+      ctx.chat.type === "private" &&
+      isAdmin(ctx) &&
+      ctx.message.reply_to_message?.text &&
+      /ID:\s*\d+/.test(ctx.message.reply_to_message.text) &&
+      typeof ctx.message.text === "string" &&
+      ctx.message.text.trim().length > 0
+    ) {
       await handleAdminGroupReply(ctx);
       return;
     }

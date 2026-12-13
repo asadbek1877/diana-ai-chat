@@ -29,7 +29,7 @@ class ChatService {
    * and either forwards the admin's text or resumes AI for that user.
    */
   async handleAdminGroupReply(input: AdminReplyInput) {
-    const match = input.replyText.match(/ID:\s(\d+)/);
+    const match = input.replyText.match(/ID:\s*(\d+)/);
     if (!match) return null;
 
     let targetTelegramId: bigint;
@@ -44,22 +44,14 @@ class ChatService {
 
     if (input.adminReplyText.trim() === "/ai") {
       await userRepo.setPausedById(targetUser.id, false);
-      return { targetTelegramId, textToSend: null, aiResumed: true };
+      return { targetTelegramId, aiResumed: true, queued: false };
     }
 
     await userRepo.setPausedById(targetUser.id, true);
-    await messageRepo.saveMessage({
-      userId: targetUser.id,
-      role: "assistant",
-      content: input.adminReplyText,
-      source: "admin_reply",
-    });
+    // Кладём в очередь — userbot-процесс отправит от имени Дианы.
+    await messageRepo.queueAdminOutbox(targetUser.id, input.adminReplyText);
 
-    return {
-      targetTelegramId,
-      textToSend: input.adminReplyText,
-      aiResumed: false,
-    };
+    return { targetTelegramId, aiResumed: false, queued: true };
   }
 }
 

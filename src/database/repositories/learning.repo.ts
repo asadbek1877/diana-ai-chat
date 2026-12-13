@@ -29,19 +29,38 @@ export class LearningRepo {
     });
   }
 
-  // Янги қоидани базага қўшиш
+  // Янги қоидани базага қўшиш.
+  // Мусорни не сохраняем: команды ("/cancel"), пустые/слишком короткие строки.
   static async saveLearnedRule(ruleText: string) {
+    const text = (ruleText || "").trim();
+    if (text.length < 8 || text.startsWith("/")) {
+      console.warn(`[Self-Learning] Правило отклонено как мусор: "${text}"`);
+      return null;
+    }
     return prisma.learnedRule.create({
-      data: { ruleText },
+      data: { ruleText: text },
     });
   }
 
-  // Диана ўқиши учун барча фаол қоидаларни олиш
-  static async getActiveRules() {
-    return prisma.learnedRule.findMany({
+  // Макс. число правил, которые реально подмешиваются в системный промпт.
+  // Больше — промпт раздувается и правила начинают конфликтовать с базовой персоной.
+  static readonly MAX_ACTIVE_RULES_IN_PROMPT = 5;
+
+  // Диана ўқиши учун фаол қоидаларни олиш (последние N, без мусора).
+  // Фильтруем команды/слишком короткие строки (напр. случайно сохранённый "/cancel").
+  static async getActiveRules(limit: number = LearningRepo.MAX_ACTIVE_RULES_IN_PROMPT) {
+    const rows = await prisma.learnedRule.findMany({
       where: { isActive: true },
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
     });
+
+    return rows
+      .filter((r) => {
+        const t = (r.ruleText || "").trim();
+        return t.length >= 8 && !t.startsWith("/");
+      })
+      .slice(0, Math.max(0, limit))
+      .reverse(); // обратно в хронологический порядок
   }
   // Очистить все факты (перевести в неактивные)
   static async clearMemoryRules() {

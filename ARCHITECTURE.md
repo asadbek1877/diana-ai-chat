@@ -1,267 +1,132 @@
-# 🤖 Diana Bot - Архитектура и интеграция модулей
+# 🤖 Diana Bot — Архитектура
 
 ## 📋 Обзор
 
-Этот документ описывает архитектуру масштабируемого Telegram-бота на TypeScript с тремя ключевыми модулями для управления AI, администрирования и логирования.
+Diana — Telegram-бот на TypeScript с AI-персоной, долгосрочной памятью о собеседнике,
+эмоциональным интеллектом, self-learning и админ-CRM панелью.
 
-### ✅ Статус
+Проект состоит из **двух отдельных Node-процессов**, запускаемых параллельно
+(`npm run dev` / `npm start` через `concurrently`):
 
-- ✅ TypeScript compilation: **CLEAN** (no errors)
-- ✅ Все 3 модуля созданы и готовы к использованию
-- ✅ Prisma схема обновлена для Settings таблицы
-- ✅ Примеры интеграции предоставлены
+| Процесс | Точка входа | Транспорт | Роль |
+|---|---|---|---|
+| **Bot API** (Client B) | [src/index.ts](src/index.ts) | grammy (Bot API) | Админ-панель, health-check, служебные фоновые задачи |
+| **Userbot** (Client A) | [src/userbot/index.ts](src/userbot/index.ts) | telegram (MTProto, реальный аккаунт) | Реальные диалоги с пользователями от лица Дианы |
 
----
-
-## 🏗️ Архитектура
-
-### 1. **src/ai/openrouter.ts** - AI интеграция
-Основной модуль для работы с OpenRouter API.
-
-```typescript
-// Использование
-import { askDiana } from "../ai/openrouter";
-
-const response = await askDiana(userMessage, chatHistory);
-```
-
-**Возможности:**
-- ✅ Автоматическая проверка `Settings.isBotActive`
-- ✅ Если бот отключен, возвращает: "Я сейчас сплю 😴"
-- ✅ Использует модель из `Settings.currentModel` (fallback: `deepseek/deepseek-chat:free`)
-- ✅ Использует промпт из `Settings.systemPrompt` (fallback: `getDianaPrompt()`)
-- ✅ Поддержка истории чата для контекста
-
-**Функции:**
-```typescript
-askDiana(userMessage: string, chatHistory: any[] = []): Promise<string>
-```
+Разделение принципиальное: обычные пользователи общаются с **живым Telegram-аккаунтом**
+через MTProto (`src/userbot/*`), а не с ботом через Bot API — так переписка выглядит
+как обычный человек, а не `@username_bot`. Bot API-процесс используется только админом
+(панель управления) и как транспорт для уведомлений/пересылки.
 
 ---
 
-### 2. **src/admin/commandCenter.ts** - Административная панель
-Полнофункциональная система управления ботом.
+## 🏗️ Основные модули
 
-```typescript
-// Использование
-import { handleAdminCommand } from "../admin/commandCenter";
+### `src/userbot/handlers.ts` — ядро диалога
+Главный обработчик входящих сообщений реального аккаунта. На каждое сообщение:
+1. Дебаунсит и объединяет сообщения, пришедшие пачкой (`UserMessageQueue`, 1 сек).
+2. Проверяет паузу/ручной режим админа (`isPaused`, `isManualMode`).
+3. Достаёт последние 18 сообщений истории из БД.
+4. Детектит явные сигналы (self-learning: "ты бот"/похвала; boundary-фразы "не пиши мне").
+5. Зовёт `ai.service.generateReply()` за ответом (с авто-поиском в интернете при необходимости).
+6. Сохраняет диалог, раз в `MEMORY_UPDATE_INTERVAL` сообщений — фоново пересчитывает память.
+7. Эмулирует "живое" поведение: online-статус, "печатает...", ответ по частям.
 
-bot.command("admin", handleAdminCommand);
-```
+### `src/services/ai.service.ts` — генерация ответа
+Собирает системный промпт из нескольких слоёв (в порядке применения):
+1. Базовая персона (`personalPrompt` юзера → глобальный `Settings.systemPrompt` → `ai/prompt.ts` fallback).
+2. Persona-модификатор (`sweet`/`sassy`/`cold`/`auto`).
+3. Выученные правила самообучения (`LearnedRule`, чего НЕ делать).
+4. **Память о собеседнике** — факты + темы (см. ниже).
+5. **Эмоциональный модификатор тона** — по настроению, определённому в этом сообщении.
 
-**Главная функция:**
-```
-/admin → Показывает админ-панель с 4 кнопками:
-  ⚙️ Сменить модель
-  📝 Изменить промпт
-  🛑 Kill Switch (включить/выключить бота)
-  📊 Статистика
-```
+Затем отправляет запрос выбранному провайдеру (`groq` / `openrouter`) с авто-fallback
+на резервный, и отдельным путём — Gemini Vision для картинок.
 
-**Экспортируемые функции:**
-```typescript
-// Обработчики кнопок админ-панели
-handleAdminCommand(ctx: Context): Promise<void>
-handleChangeModel(ctx: Context): Promise<void>
-handleChangePrompt(ctx: Context): Promise<void>
-handleToggleBot(ctx: Context): Promise<void>
-handleStats(ctx: Context): Promise<void>
+### 🧠 `src/services/memory.service.ts` + `src/database/repositories/profile.repo.ts` — долгосрочная память
+Раз в `MEMORY_UPDATE_INTERVAL` (6) сообщений пользователя в фоне запускается AI-анализ
+(`extractUserMemory` в `gemini.service.ts`): извлекаются факты о человеке (имя, работа,
+интересы...) и темы разговора, сливаются с уже известными (без дублирования) и
+сохраняются в `UserProfile.personalityNotes` / `topicsDiscussed`. Эти факты подмешиваются
+в системный промпт для каждого следующего ответа — Диана реально помнит собеседника,
+а не только последние 18 сообщений.
 
-// Сохранение настроек
-saveNewModel(modelName: string): Promise<boolean>
-saveNewPrompt(prompt: string): Promise<boolean>
+Все AI-извлечённые факты проходят через **`src/utils/sanitize.ts`** (обрезка длины,
+отсечение переносов строк, фильтр паттернов prompt injection) прежде чем попасть
+в системный промпт — это untrusted-данные с точки зрения безопасности, т.к. в конечном
+счёте являются производной от текста, который написал пользователь.
 
-// Управление состоянием
-getAdminState(adminId: number): AdminState | undefined
-clearAdminState(adminId: number): void
-```
+Дневной лимит `MAX_MEMORY_UPDATES_PER_DAY` защищает от неограниченного расхода
+Gemini-квоты на очень активных собеседниках.
 
-**Система состояния админа:**
-```
-Использует Memory Map для отслеживания:
-- adminStates: Map<adminId, { action, data }>
-- action: "waitingForModel" | "waitingForPrompt"
-```
+### 💖 `src/services/emotion.service.ts` — эмоциональный интеллект
+Синхронный (без AI-вызова) эвристический детектор настроения по ключевым
+словам/эмодзи: `sad` / `angry` / `tired` / `anxious` / `happy` / `flirty` / `neutral`.
+Меняет тон ответа налету (мягче при грусти, спокойнее при злости) и сохраняется
+в `UserProfile.currentMood` для отображения в админке. Синтетические системные
+сообщения (проактивные триггеры) не детектятся — используется последнее известное
+настроение, чтобы не затирать реальные данные служебным текстом.
 
----
+### `src/services/self-learning.service.ts` — самообучение
+Раз в сутки (проверка раз в час, запуск при совпадении целевого UTC-часа — не
+привязано к моменту старта процесса, переживает рестарты/деплои) анализирует
+накопленные сигналы успеха/ошибки (`InteractionLog`) через **прямой вызов
+AI-провайдера** (не через `ai.service.generateReply` — мета-анализ логов не должен
+проходить через персону/память/эмоции Дианы) и выводит правила поведения
+(`LearnedRule`), которые подмешиваются в промпт следующих ответов.
 
-### 3. **src/logger/chatLogger.ts** - Логирование чатов
-Реальное логирование с уведомлениями администратору.
+### `src/services/proactive.service.ts` — проактивные сообщения
+Раз в час проверяет пользователей, не писавших 2+ дня и не попросивших оставить их
+в покое (`canMessageFirst`). Если в памяти есть недавняя тема разговора — использует
+её, чтобы открыть диалог содержательно, а не абстрактным "куку".
 
-```typescript
-// Использование
-import { handleUserMessage, getUserChatHistory } from "../logger/chatLogger";
+### `src/bot/handlers/admin.handler.ts` + `src/services/admin.service.ts` — CRM-панель
+Инлайн-меню в Telegram (только для `ADMIN_ID`): статистика, список пользователей,
+карточка юзера (память, настроение, AI-досье, персона, ручной режим, экспорт чата),
+глобальные настройки (модель, промпт, kill switch), рассылка.
 
-const chatHistory = await getUserChatHistory(userId, 10);
-await handleUserMessage(ctx, userMessage, botResponse, bot);
-```
-
-**Экспортируемые функции:**
-```typescript
-// Управление пользователями
-ensureUserExists(telegramId: bigint | string, firstName?: string, username?: string)
-  → Promise<User | null>
-
-// Логирование сообщений
-logChatMessage(userId: string, role: "user" | "assistant", content: string)
-  → Promise<boolean>
-
-// Уведомления админу
-notifyAdmin(bot: Bot, userMessage: string, botResponse: string, userInfo)
-  → Promise<boolean>
-
-// Оркестрация
-handleUserMessage(ctx: Context, userMessage: string, botResponse: string, bot: Bot)
-  → Promise<void>
-
-// История чата
-getUserChatHistory(userId: string, limit: number = 50)
-  → Promise<Message[]>
-
-// Администрирование
-clearUserChatHistory(userId: string)
-  → Promise<number>
-
-getUserStats(userId: string)
-  → Promise<UserStats | null>
-```
+### Провайдеры (`src/providers/*`)
+`groq.provider.ts` / `openrouter.provider.ts` — единый интерфейс `AIProvider.ask()`.
+Основной путь — Groq, авто-fallback на OpenRouter при ошибке. Vision — отдельно через
+`gemini.service.ts` (напрямую по `GEMINI_API_KEY`, минуя OpenRouter).
 
 ---
 
-## 🔗 Интеграция в bot/index.ts
+## 📊 Ключевые Prisma-модели
 
-### Шаг 1: Импортируйте модули
-```typescript
-import { askDiana } from "../ai/openrouter";
-import {
-  handleAdminCommand,
-  handleChangeModel,
-  handleChangePrompt,
-  handleToggleBot,
-  handleStats,
-  getAdminState,
-  clearAdminState
-} from "../admin/commandCenter";
-import {
-  handleUserMessage,
-  ensureUserExists,
-  getUserChatHistory
-} from "../logger/chatLogger";
-```
-
-### Шаг 2: Добавьте middleware
-```typescript
-import { session } from "grammy";
-
-bot.use(session()); // Для хранения состояния пользователя
-```
-
-### Шаг 3: Установите админ-команды
-```typescript
-bot.command("admin", handleAdminCommand);
-bot.callbackQuery("admin_change_model", handleChangeModel);
-bot.callbackQuery("admin_change_prompt", handleChangePrompt);
-bot.callbackQuery("admin_toggle_bot", handleToggleBot);
-bot.callbackQuery("admin_stats", handleStats);
-```
-
-### Шаг 4: Обновите обработчик сообщений
-```typescript
-bot.on("message:text", async (ctx) => {
-  if (!ctx.from || !ctx.message?.text) return;
-
-  const ADMIN_ID = Number(process.env.ADMIN_ID);
-  const adminState = getAdminState(ctx.from.id);
-
-  // Обработка ввода модели
-  if (adminState?.action === "waitingForModel") {
-    const modelName = ctx.message.text?.trim();
-    const success = await saveNewModel(modelName);
-    await ctx.reply(success ? "✅ Модель изменена!" : "❌ Ошибка");
-    clearAdminState(ctx.from.id);
-    return;
-  }
-
-  // Обработка ввода промпта
-  if (adminState?.action === "waitingForPrompt") {
-    const prompt = ctx.message.text?.trim();
-    const success = await saveNewPrompt(prompt);
-    await ctx.reply(success ? "✅ Промпт изменен!" : "❌ Ошибка");
-    clearAdminState(ctx.from.id);
-    return;
-  }
-
-  // Обычная обработка сообщения
-  const userMessage = ctx.message.text;
-  const telegramId = String(ctx.from.id);
-
-  try {
-    // 1️⃣ Создаем/получаем пользователя
-    const user = await ensureUserExists(telegramId, ctx.from.first_name, ctx.from.username);
-    if (!user) return ctx.reply("❌ Ошибка при создании профиля");
-
-    // 2️⃣ Получаем историю чата
-    const chatHistory = await getUserChatHistory(user.id, 10);
-
-    // 3️⃣ "Печатает..." уведомление
-    await ctx.api.sendChatAction(ctx.chat.id, "typing");
-
-    // 4️⃣ Получаем ответ от AI
-    const botResponse = await askDiana(userMessage, chatHistory);
-
-    // 5️⃣ Логируем и уведомляем админа
-    await handleUserMessage(ctx, userMessage, botResponse, bot);
-
-    // 6️⃣ Отправляем ответ
-    await ctx.reply(botResponse);
-  } catch (error) {
-    console.error("Error:", error);
-    await ctx.reply("❌ Ошибка при обработке");
-  }
-});
-```
-
----
-
-## 📊 Prisma модели
-
-### Settings
-```prisma
-model Settings {
-  id           Int      @id @default(1)
-  currentModel String   @default("llama-3.1-8b-instant")
-  systemPrompt String   @db.Text
-  isBotActive  Boolean  @default(true)
-  updatedAt    DateTime @updatedAt
-}
-```
-
-### User
 ```prisma
 model User {
-  id         String   @id @default(uuid())
-  telegramId BigInt   @unique
-  username   String?
-  firstName  String?
-  platform   String   @default("TELEGRAM")
-  isPaused   Boolean  @default(false)
-  isBlocked  Boolean  @default(false)
-  createdAt  DateTime @default(now())
-  lastSeen   DateTime @updatedAt
-  messages   Message[]
-  profile    UserProfile?
+  telegramId      BigInt   @unique
+  isPaused        Boolean  // админ поставил на паузу
+  isManualMode    Boolean  // ИИ выключен, отвечает только админ вручную
+  isTracking      Boolean  // пересылать переписку админу
+  personaMode     String   // sweet | sassy | cold | auto
+  personalPrompt  String?  // персональный override системного промпта
+  canMessageFirst Boolean  // проактивные сообщения разрешены (уважает "не пиши мне")
+  aiSummary       String?  // AI-досье (Gemini), обновляется вручную из админки
+  profile         UserProfile?
 }
-```
 
-### Message
-```prisma
-model Message {
-  id        String   @id @default(uuid())
-  userId    String
-  role      String   // "user" или "assistant"
-  content   String   @db.Text
-  createdAt DateTime @default(now())
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+model UserProfile {
+  personalityNotes String   // факты о собеседнике (память)
+  topicsDiscussed  Json     // [{ topic, lastMentioned }]
+  currentMood      String   // текущее эмоц. состояние
+  messageCount     Int
+}
+
+model Settings {
+  currentModel  String   // глобальная AI-модель
+  systemPrompt  String   // глобальный системный промпт
+  isBotActive   Boolean  // kill switch
+}
+
+model LearnedRule {
+  ruleText String  // "не делать X" — выведено self-learning'ом
+}
+
+model InteractionLog {
+  isPositive Boolean  // сигнал для self-learning: успех/ошибка
+  isAnalyzed Boolean
 }
 ```
 
@@ -270,119 +135,49 @@ model Message {
 ## ⚙️ Переменные окружения
 
 ```bash
-# Telegram
-BOT_TOKEN=xxxxx
-ADMIN_ID=123456789
+BOT_TOKEN=            # Bot API токен (админ-панель, уведомления)
+ADMIN_ID=             # Telegram ID админа
+ADMIN_GROUP_ID=       # (опционально) группа для лога переписки
 
-# OpenRouter AI
-OPENROUTER_API_KEY=sk-or-xxxxx
+API_ID=               # Telegram MTProto (userbot)
+API_HASH=
+SESSION_STRING=       # сохранённая сессия userbot-аккаунта
 
-# Database
-DATABASE_URL=postgresql://user:password@localhost:5432/diana
+GROQ_API_KEY=         # основной провайдер ответов
+OPENROUTER_API_KEY=   # fallback-провайдер + self-learning анализ
+GEMINI_API_KEY=       # Vision, AI-досье, извлечение памяти (опционально — фичи мягко отключаются без него)
+TAVILY_API_KEY=       # поиск в интернете
+
+DATABASE_URL=         # PostgreSQL (Neon), через Prisma + PrismaPg adapter
+PORT=                 # health-check сервер
 ```
 
 ---
 
-## 🔄 Примеры использования
+## 🧪 Тесты и сборка
 
-### Пример 1: Получить историю пользователя
-```typescript
-import { getUserChatHistory } from "../logger/chatLogger";
-
-const history = await getUserChatHistory(userId, 20);
-console.log(history); 
-// [{id, role: "user", content, createdAt}, ...]
-```
-
-### Пример 2: Получить статистику
-```typescript
-import { getUserStats } from "../logger/chatLogger";
-
-const stats = await getUserStats(userId);
-console.log(stats);
-// { user, totalMessages: 42, joinedAt, isBlocked }
-```
-
-### Пример 3: Переключить бота
-```typescript
-import { handleToggleBot } from "../admin/commandCenter";
-
-await handleToggleBot(ctx); // Переключает isBotActive
-```
-
-### Пример 4: Проверить статус бота перед ответом
-```typescript
-import { askDiana } from "../ai/openrouter";
-
-const response = await askDiana("привет");
-if (response === "Я сейчас сплю 😴") {
-  console.log("Бот отключен администратором");
-}
-```
-
----
-
-## 🧪 Тестирование
-
-### Проверить TypeScript
 ```bash
-npx tsc --noEmit
+npm test          # node:test — юнит-тесты чистых функций (emotion, sanitize)
+npx tsc --noEmit  # проверка типов без сборки
+npm run build     # компиляция в dist/
+npm run dev       # оба процесса (bot + userbot) через nodemon + concurrently
 ```
 
-### Запустить бота
-```bash
-npm run dev
-```
-
-### Проверить компиляцию ES
-```bash
-npm run build
-```
+Схема БД синхронизируется через `prisma db push` (не `migrate dev` — история
+миграций в `prisma/migrations/` отстаёт от реальной схемы продакшн-БД; `db push`
+безопасен для аддитивных изменений и не требует сверки истории).
 
 ---
 
-## 📝 Примечания по разработке
+## 🔒 Замечания по безопасности
 
-### Pool-based Prisma
-Все модули используют `PrismaPg` adapter с `Pool` для оптимальной работы с PostgreSQL:
-```typescript
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const adapter = new PrismaPg(pool);
-const prisma = new PrismaClient({ adapter });
-```
-
-### Управление состоянием администратора
-Вместо `ctx.session` используется `Map<adminId, state>` для избежания типовых конфликтов:
-```typescript
-const adminStates = new Map<number, { action: string; data?: any }>();
-```
-
-### Обработка telegramId
-`telegramId` в Prisma хранится как `BigInt`, поэтому преобразуйте строки:
-```typescript
-const tgId = typeof telegramId === "string" ? BigInt(telegramId) : telegramId;
-```
-
----
-
-## 🚀 Следующие шаги
-
-1. ✅ **Скопируйте интеграцию** из `INTEGRATION_EXAMPLE.ts` в `src/bot/index.ts`
-2. ✅ **Убедитесь, что Settings запись** существует в БД (id=1)
-3. ✅ **Протестируйте** команду `/admin` с вашим ADMIN_ID
-4. ✅ **Проверьте уведомления** в DM админа
-
----
-
-## 📚 Дополнительные ресурсы
-
-- [Grammy documentation](https://grammy.dev/)
-- [Prisma documentation](https://www.prisma.io/docs/)
-- [OpenRouter API](https://openrouter.ai/docs)
-- [TypeScript strict mode](https://www.typescriptlang.org/tsconfig#strict)
-
----
-
-**Версия:** 1.0  
-**Дата создания:** 2024  
-**Статус:** Production Ready ✅
+- Все extracted-данные от AI (память о пользователе) проходят санитизацию
+  (`src/utils/sanitize.ts`) перед тем как осесть в системном промпте — защита
+  от persistent prompt injection через сообщения пользователя.
+- Админ-доступ (`isAdmin()`) — строгое сравнение `ctx.from.id === env.ADMIN_ID`,
+  проверяется в каждом admin-хендлере отдельно.
+- `.env` в `.gitignore`, секреты не коммитятся.
+- Circuit breaker (`src/index.ts`) останавливает исходящие запросы на 60 сек при 429
+  от Telegram API.
+- Дневные лимиты (поиск в интернете, обновления памяти) защищают от неограниченного
+  расхода платных AI-квот одним активным пользователем.
